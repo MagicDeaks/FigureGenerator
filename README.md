@@ -19,10 +19,13 @@ on Linux), matplotlib falls back to Helvetica or DejaVu Sans and warns.
 python src/main.py -i "path/to/data.xlsx" -o figures
 ```
 
-Run `python src/main.py --help` for every option. The main ones:
+Settings come from [`config.toml`](config.toml) (see [Configuration](#configuration)).
+Command-line options override it for one run. Run `python src/main.py --help`
+for every option. The main ones:
 
 | Option | Default | Effect |
 |---|---|---|
+| `-c`, `--config` | `config.toml` | Use another config file. |
 | `-o`, `--output-dir` | `./figures` | Where figures are written (created if missing). |
 | `-f`, `--format` | `svg` | `svg`, `pdf`, `png` or `jpg`. |
 | `-x`, `--x-padding` / `-y`, `--y-padding` | `1.05` / `1.1` | Axis padding; `1` means none. |
@@ -34,7 +37,29 @@ Run `python src/main.py --help` for every option. The main ones:
 | `--tga` (or `-g`) | off | TGA figures. |
 | `--transition` (or `-k`) | off | Transition figures. |
 
-Output files are named after the sheet, e.g. `deviations_SmOHCO_3.svg`.
+The defaults shown are those in `config.toml`. Output files are named after
+the sheet, e.g. `deviations_SmOHCO_3.svg`.
+
+## Configuration
+
+`config.toml` at the repo root is loaded automatically. It lists every setting
+with its default value and a comment, grouped into sections:
+
+| Section | Controls |
+|---|---|
+| `[output]` | Output directory and file format. |
+| `[figures]` | Which figures to make, and split or combined deviations. |
+| `[layout]` | Figure size, axis padding, tick count, line width. |
+| `[inset]` | Inset on/off per figure, maximum temperature, position and size, ticks. |
+| `[legend]` | Legend position per figure, distance from the edges, font size, frame. |
+| `[style]` | Matplotlib style file, sample markers and colours, curve colour. |
+| `[labels]` | Axis labels (mathtext). |
+| `[columns]` | Column headers to read from each sheet. |
+
+To keep several setups, copy the file, change what you need (any key you leave
+out keeps its default) and pass it with `--config`. Unknown keys, wrong types
+and out-of-range values are reported with the offending key. Fonts, tick
+directions and other matplotlib settings live in `style.mplstyle`.
 
 ## Workbook layout
 
@@ -50,7 +75,22 @@ ignored.
 | Transition | `Transition Temperature`, `Transition Heat Capacity`, `Spline Temperature`, `Spline Heat Capacity` |
 | TGA | `TGA Temperature` (°C), `TGA Mass Loss` (%) |
 
-A sheet missing a figure's columns is skipped for that figure, with a message.
+Header names can be changed in the `[columns]` section of the config. A sheet
+missing a figure's columns is skipped for that figure, with a message.
+
+## Code layout
+
+| File | Contents |
+|---|---|
+| `src/main.py` | Entry point. |
+| `src/figure_generator/cli.py` | Command-line options and `main`. |
+| `src/figure_generator/config.py` | Settings, defaults, loading and validation. |
+| `src/figure_generator/data.py` | Reading the workbook; clean columns per sheet. |
+| `src/figure_generator/labels.py` | Legend labels and file names from sheet names. |
+| `src/figure_generator/limits.py` | Axis-limit arithmetic. |
+| `src/figure_generator/axes.py` | Shared plotting and axis formatting. |
+| `src/figure_generator/figures.py` | The four figure types. |
+| `src/figure_generator/pipeline.py` | Builds and saves every enabled figure. |
 
 ## Tests
 

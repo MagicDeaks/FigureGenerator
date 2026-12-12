@@ -1,0 +1,78 @@
+# FigureGenerator configuration.
+#
+# Loaded automatically from the repo root; pass --config to use another file.
+# Every value here is the built-in default, so you can delete any key you
+# don't change. Command-line options override this file.
+
+[output]
+directory = "./figures"   # relative to the directory you run from
+format = "svg"            # svg, pdf, png or jpg
+
+[figures]
+heat_capacity = true
+deviations = true
+dev_split = true          # one deviation figure per sample; false = combined
+transition = false
+tga = false
+
+[layout]
+width = 5.0               # inches; figures are saved at exactly this size
+height = 3.5
+x_padding = 1.05          # 1 means no padding
+y_padding = 1.1
+major_ticks = 7           # maximum number of major tick intervals per axis
+line_width = 0.7          # smoothed curves, splines, TGA lines, zero line
+
+[inset]
+heat_capacity = true      # low-temperature inset on the heat-capacity figure
+deviations = true         # ... and on deviation figures
+max_temperature = 14.8    # K
+bounds = [0.50, 0.10, 0.40, 0.40]   # x0, y0, width, height (axes fraction)
+margin = 0.10             # gap kept between the inset top and data to its right
+x_ticks = 8
+y_ticks = 5
+label_size = 8.0
+
+[legend]
+# Any of: best, upper left, upper right, lower left, lower right,
+# upper center, lower center, center left, center right, center
+heat_capacity = "upper left"
+deviations = "upper right"
+transition = "upper right"
+tga = "upper right"
+offset = 0.05             # distance from the axes edges (axes fraction)
+font_size = 8.0
+frame = false
+
+[style]
+mplstyle = "style.mplstyle"   # matplotlib style; relative to this file
+# Samples take markers and colours by sheet position, cycling when they run out.
+markers = ["o", "v", "D", "^", "s", "*", "p", "h", "<", ">"]
+colors = [
+    "#7F7F7F", "#0000FF", "#00D100", "#CC8800", "#FF33CC",
+    "#00B3B3", "#8000FF", "#FF0000", "#996633",
+]
+curve_color = "black"     # smoothed curves, splines and the zero line
+
+[labels]
+# Matplotlib mathtext. Single-quoted TOML strings keep backslashes as-is.
+temperature_kelvin = '$T\,/\,\mathrm{K}$'
+heat_capacity = '$C_{p,\mathrm{m}}\,/\,(\mathrm{J\cdot K^{-1}\!\!\cdot mol^{-1}})$'
+deviation = '$100\,(C_{p,\mathrm{m}} - C_{p,\mathrm{fit}})\,/\,C_{p,\mathrm{fit}}$'
+transition = '$(C_{p,\mathrm{m}} - C_{p,\mathrm{lattice}})\,/\,(\mathrm{J\cdot K^{-1}\!\!\cdot mol^{-1}})$'
+temperature_celsius = '$T\,/\,^{\circ}\mathrm{C}$'
+mass_percent = '$\mathrm{Mass}\,/\,\%$'
+
+[columns]
+# Column headers to read from each sheet.
+measured_temperature = "Measured Temperature"
+measured_heat_capacity = "Measured Heat Capacity"
+smoothed_temperature = "Smoothed Temperature"
+smoothed_heat_capacity = "Smoothed Heat Capacity"
+fit_deviations = "Fit Deviations"
+transition_temperature = "Transition Temperature"
+transition_heat_capacity = "Transition Heat Capacity"
+spline_temperature = "Spline Temperature"
+spline_heat_capacity = "Spline Heat Capacity"
+tga_temperature = "TGA Temperature"
+tga_mass = "TGA Mass Loss"
