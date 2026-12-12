@@ -3,9 +3,9 @@
 # Fonts & Text
 font.family: sans-serif
 font.sans-serif: Arial, Helvetica, DejaVu Sans
-font.size: 12.0
-axes.labelsize: 12.0
-axes.titlesize: 12.0
+font.size: 10.0
+axes.labelsize: 10.0
+axes.titlesize: 10.0
 
 # LaTeX Font Override
 mathtext.fontset: custom
@@ -26,6 +26,9 @@ lines.markersize: 4
 lines.markeredgecolor: black
 lines.markeredgewidth: 0.4
 lines.linestyle: None
+axes.autolimit_mode: round_numbers
+axes.xmargin: 0
+axes.ymargin: 0
 
 # Tick Markers
 xtick.direction: in
