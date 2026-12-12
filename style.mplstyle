@@ -56,7 +56,7 @@ xtick.minor.width: 0.5
 ytick.minor.width: 0.5
 
 # Save Defaults
-savefig.bbox: tight
-savefig.pad_inches: 0.05
-savefig.format: jpg
+# Figures use constrained layout instead of savefig.bbox: tight, so the saved
+# file is exactly the requested size. The output format comes from --format.
+savefig.format: svg
 savefig.dpi: 600

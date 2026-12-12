@@ -1,843 +1,699 @@
+"""Turn heat-capacity data in an Excel workbook into publication-ready figures.
+
+Each sheet of the workbook is one sample; the sheet name becomes its legend
+label. See README.md for the expected columns.
+"""
+
+from __future__ import annotations
+
 import argparse
-import os
+import logging
+import re
+import sys
+import zipfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
-from matplotlib.axes import Axes
+import matplotlib.transforms as mtransforms
 import numpy as np
 import pandas as pd
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
+from matplotlib.mathtext import MathTextParser
+from openpyxl.utils.exceptions import InvalidFileException
 
-marker = ["o", "v", "D", "^", "s", "*"]
-color = ["#7F7F7F", "#0000FF", "#00D100", "#CC8800", "#FF33CC", ""]
+log = logging.getLogger("figure_generator")
+
+STYLE_PATH = Path(__file__).resolve().parent.parent / "style.mplstyle"
+
+# Per-sample styling. Markers and colours cycle independently, so a sample's
+# look depends only on its sheet position and stays the same in every figure.
+MARKERS = ("o", "v", "D", "^", "s", "*", "p", "h", "<", ">")
+COLORS = (
+    "#7F7F7F",
+    "#0000FF",
+    "#00D100",
+    "#CC8800",
+    "#FF33CC",
+    "#00B3B3",
+    "#8000FF",
+    "#FF0000",
+    "#996633",
+)
+
+# Layout
+DEFAULT_FIGSIZE = (5.0, 3.5)
+INSET_BOUNDS = (0.50, 0.10, 0.40, 0.40)  # x0, y0, width, height (axes fraction)
+INSET_MARGIN = 0.10
+# Data to the right of the inset's left edge is kept above this axes fraction.
+INSET_CLEARANCE = INSET_BOUNDS[1] + INSET_BOUNDS[3] + INSET_MARGIN
+MAJOR_TICKS = 7
+INSET_X_TICKS = 8
+INSET_Y_TICKS = 5
+LINE_WIDTH = 0.7
+LEGEND_FONTSIZE = 8
+INSET_LABEL_SIZE = 8
+LEGEND_ANCHORS = {"upper left": (0.05, 0.95), "upper right": (0.95, 0.95)}
+
+# Axis labels (quantity / unit throughout)
+CP_UNITS = r"\mathrm{J\cdot K^{-1}\!\!\cdot mol^{-1}}"
+T_KELVIN_LABEL = r"$T\,/\,\mathrm{K}$"
+HEAT_CAPACITY_LABEL = rf"$C_{{p,\mathrm{{m}}}}\,/\,({CP_UNITS})$"
+DEVIATION_LABEL = (
+    r"$100\,(C_{p,\mathrm{m}} - C_{p,\mathrm{fit}})\,/\,C_{p,\mathrm{fit}}$"
+)
+TRANSITION_LABEL = (
+    rf"$(C_{{p,\mathrm{{m}}}} - C_{{p,\mathrm{{lattice}}}})\,/\,({CP_UNITS})$"
+)
+T_CELSIUS_LABEL = r"$T\,/\,^{\circ}\mathrm{C}$"
+MASS_PERCENT_LABEL = r"$\mathrm{Mass}\,/\,\%$"
+
+# Workbook columns
+MEASURED_T = "Measured Temperature"
+MEASURED_CP = "Measured Heat Capacity"
+SMOOTHED_T = "Smoothed Temperature"
+SMOOTHED_CP = "Smoothed Heat Capacity"
+FIT_DEVIATIONS = "Fit Deviations"
+TRANSITION_T = "Transition Temperature"
+TRANSITION_CP = "Transition Heat Capacity"
+SPLINE_T = "Spline Temperature"
+SPLINE_CP = "Spline Heat Capacity"
+TGA_T = "TGA Temperature"
+TGA_MASS = "TGA Mass Loss"
+
+OUTPUT_FORMATS = ("svg", "pdf", "png", "jpg")
+
+_MATHTEXT_ESCAPES = {"$": r"\$", "%": r"\%", "#": r"\#", " ": r"\ "}
+_mathtext_parser = MathTextParser("path")
 
 
-def parse_input() -> argparse.Namespace:
+# --------------------------------------------------------------------------
+# Labels and names
+# --------------------------------------------------------------------------
+
+
+def mathtext_label(name: str) -> str:
+    """Return a legend label for a sheet name.
+
+    `_` and `^` are kept so names like ``Gd_2O_3`` render with subscripts.
+    Characters with special meaning in mathtext are escaped. If the result
+    still isn't valid mathtext (e.g. a trailing ``_``), the plain name is used.
+    """
+    body = "".join(_MATHTEXT_ESCAPES.get(ch, ch) for ch in name)
+    label = rf"$\mathrm{{{body}}}$"
     try:
-        parser = argparse.ArgumentParser(
-            description="Automated pipeline to process Excel data into publication-ready figures."
-        )
-
-        parser.add_argument(
-            "-i", "--input", required=True, type=str, help="Path to input Excel file."
-        )
-
-        parser.add_argument(
-            "-o",
-            "--output-dir",
-            type=str,
-            default="./figures",
-            help="Path to output directory.",
-        )
-
-        parser.add_argument(
-            "-x",
-            "--x-padding",
-            type=float,
-            default=1.05,
-            help="Padding for x-axes. 1 means no padding.",
-        )
-
-        parser.add_argument(
-            "-y",
-            "--y-padding",
-            type=float,
-            default=1.1,
-            help="Padding for y-axes. 1 means no padding.",
-        )
-
-        parser.add_argument(
-            "-t",
-            "--inset-temp",
-            type=float,
-            default=14.8,
-            help="Maximum temperature of the inset.",
-        )
-
-        parser.add_argument(
-            "-d",
-            "--dev-split",
-            type=lambda x: str(x).lower() in ["true", "1", "t", "y", "yes"],
-            default=True,
-            help="Whether to generate separate figures for deviations.",
-        )
-
-        parser.add_argument(
-            "-g",
-            "--tga",
-            type=lambda x: str(x).lower() in ["true", "1", "t", "y", "yes"],
-            default=False,
-            help="Whether to generate TGA figures.",
-        )
-
-        parser.add_argument(
-            "-m",
-            "--make-inset",
-            type=lambda x: str(x).lower() in ["true", "1", "t", "y", "yes"],
-            default=True,
-            help="Whether to make inset deviation figures.",
-        )
-
-        parser.add_argument(
-            "-k",
-            "--transition",
-            type=lambda x: str(x).lower() in ["true", "1", "t", "y", "yes"],
-            default=False,
-            help="Whether to generate transition figures.",
-        )
-
-        args = parser.parse_args()
-
-        print(f"Loading data from: {args.input}")
-        print(f"Output directory: {args.output_dir}")
-
-        if not os.path.exists(args.output_dir):
-            os.makedirs(args.output_dir)
-
-        return args
-    except Exception as e:
-        print(e)
-        exit(1)
+        _mathtext_parser.parse(label)
+    except ValueError:
+        return name.replace("$", r"\$")
+    return label
 
 
-def read_excel_file(path: str) -> dict[int | str, pd.DataFrame]:
-    with pd.ExcelFile(path, engine="openpyxl") as xls:
-        sheet_names = xls.sheet_names
-        print(f"Detected sheets: {sheet_names}")
-
-        all_data: dict[int | str, pd.DataFrame] = {}
-
-        for sheet in sheet_names:
-            df = pd.read_excel(xls, sheet_name=sheet)
-            all_data[sheet] = df
-
-        return all_data
+def slugify(name: str) -> str:
+    """Turn a sheet name into a safe file-name fragment."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    return slug or "sheet"
 
 
-def generate_heat_capacity_figure(
-    all_data: dict[int | str, pd.DataFrame], args: argparse.Namespace
-) -> None:
-    output_dir: str = args.output_dir
-    x_pad: float = args.x_padding
-    y_pad: float = args.y_padding
-    inset_x_max: float = args.inset_temp
-
-    # Import style information
-    plt.style.use("./style.mplstyle")
-
-    # Generate Plot (fig, ax) and Inset (ax_inset)
-    fig, ax = plt.subplots(figsize=(5, 3.5))
-
-    inset_bounds = (0.50, 0.10, 0.40, 0.40)
-    ax_inset = ax.inset_axes(inset_bounds)
-
-    inset_x_min, inset_y_min = 0.0, 0.0
-
-    # Plot Data & Determine Maximum
-    max_temperature: float = 0.0
-    max_heat_capacity: float = 0.0
-    inset_max_heat_capacity: float = 0.0
-    i = 0
-    for label, df in all_data.items():
-        # Plot the Heat Capacity
-        add_heat_capacity_plot(
-            ax,
-            ax_inset,
-            str(label),
-            df["Measured Temperature"],
-            df["Measured Heat Capacity"],
-            df["Smoothed Temperature"],
-            df["Smoothed Heat Capacity"],
-            m=marker[i],
-            c=color[i],
-        )
-        # Determine Maxima
-        if df["Measured Temperature"].max() > max_temperature:
-            max_temperature = float(df["Measured Temperature"].max())
-        if df["Measured Heat Capacity"].max() > max_heat_capacity:
-            max_heat_capacity = float(df["Measured Heat Capacity"].max())
-
-        max_idx = index_of_max(df["Measured Temperature"], inset_x_max)
-        subset_max = (
-            float(df["Measured Heat Capacity"].iloc[:max_idx].max())
-            if max_idx != -1
-            else 0.0
-        )
-        if subset_max > inset_max_heat_capacity:
-            inset_max_heat_capacity = subset_max
-        i += 1
-
-    # Format the Figure
-    inset_y_max = inset_max_heat_capacity * y_pad
-    format_figure(
-        ax,
-        ax_inset,
-        0.0,
-        max_temperature * x_pad,
-        0.0,
-        max_heat_capacity,
-        inset_x_min,
-        inset_x_max,
-        inset_y_min,
-        inset_y_max,
-        r"$T\mathrm{/K}$",
-        r"$C_{p,\mathrm{m}}\mathrm{\,(J\cdot K^{-1}\!\!\cdot mol^{-1})}$",
-    )
-
-    # Save the Figure and Close
-    plt.savefig(f"{output_dir}/heat_capacity.svg")
-    print(f"Figure saved to: {args.output_dir}/heat_capacity.svg")
-
-    plt.close(fig)
+# --------------------------------------------------------------------------
+# Data
+# --------------------------------------------------------------------------
 
 
-def add_heat_capacity_plot(
-    ax: Axes,
-    ax_inset: Axes,
-    label: str,
-    measured_temperature: pd.Series,
-    measured_heat_capacity: pd.Series,
-    smoothed_temperature: pd.Series,
-    smoothed_heat_capacity: pd.Series,
-    m: str = "s",
-    c: str = "blue",
-) -> None:
-    # Escape spaces so the LaTeX MathText engine recognizes them
-    formatted_label = label.replace(" ", r"\ ")
+@dataclass(frozen=True, eq=False)
+class Sample:
+    index: int
+    name: str
+    slug: str
+    data: pd.DataFrame
 
+    @property
+    def marker(self) -> str:
+        return MARKERS[self.index % len(MARKERS)]
+
+    @property
+    def color(self) -> str:
+        return COLORS[self.index % len(COLORS)]
+
+    @property
+    def label(self) -> str:
+        return mathtext_label(self.name)
+
+    def columns(self, *names: str) -> pd.DataFrame | None:
+        """Return the named columns as numbers, without incomplete rows.
+
+        Returns None if any column is missing from the sheet. The result may be
+        empty if no row has a value in every column.
+        """
+        if any(n not in self.data.columns for n in names):
+            return None
+        numeric = self.data[list(names)].apply(pd.to_numeric, errors="coerce")
+        return numeric.dropna().reset_index(drop=True)
+
+
+def make_samples(sheets: dict[str, pd.DataFrame]) -> list[Sample]:
+    """Wrap sheets as samples, giving each a unique file-name slug."""
+    samples: list[Sample] = []
+    used: set[str] = set()
+    for index, (name, df) in enumerate(sheets.items()):
+        base = slugify(str(name))
+        slug, n = base, 2
+        while slug.lower() in used:
+            slug = f"{base}_{n}"
+            n += 1
+        used.add(slug.lower())
+        samples.append(Sample(index, str(name), slug, df))
+    return samples
+
+
+def load_samples(path: str | Path) -> list[Sample]:
+    sheets = pd.read_excel(path, sheet_name=None, engine="openpyxl")
+    log.info("Detected sheets: %s", list(sheets))
+    return make_samples({str(k): v for k, v in sheets.items()})
+
+
+def series_with(
+    samples: Sequence[Sample], *names: str, figure: str, required: bool = True
+) -> list[tuple[Sample, pd.DataFrame]]:
+    """Collect samples that have usable data in the named columns.
+
+    Skipped samples are logged as warnings when the figure needs every sheet
+    (`required`), or as info when the columns are optional per sheet.
+    """
+    level = logging.WARNING if required else logging.INFO
+    found: list[tuple[Sample, pd.DataFrame]] = []
+    for sample in samples:
+        df = sample.columns(*names)
+        if df is None:
+            missing = [n for n in names if n not in sample.data.columns]
+            log.log(level, "%s: skipping '%s' (missing %s)", figure, sample.name,
+                    ", ".join(missing))
+        elif df.empty:
+            log.log(level, "%s: skipping '%s' (no complete rows)", figure,
+                    sample.name)
+        else:
+            found.append((sample, df))
+    return found
+
+
+# --------------------------------------------------------------------------
+# Limits
+# --------------------------------------------------------------------------
+
+
+def pad_limits(lo: float, hi: float, factor: float) -> tuple[float, float]:
+    """Push limits outward by (factor - 1) times their distance from zero.
+
+    A factor of 1 means no padding. Unlike multiplying by the factor, this
+    never pulls a limit inward when it is negative (or positive, for `lo`).
+    """
+    extra = factor - 1.0
+    return lo - extra * abs(lo), hi + extra * abs(hi)
+
+
+def nonsingular(lo: float, hi: float) -> tuple[float, float]:
+    """Widen a zero-width range so matplotlib can use it as axis limits."""
+    a, b = mtransforms.nonsingular(lo, hi, expander=0.1)
+    return float(a), float(b)
+
+
+def extrema(
+    t: pd.Series,
+    v: pd.Series,
+    *,
+    at_most: float | None = None,
+    above: float | None = None,
+) -> tuple[float, float] | None:
+    """Min and max of `v` where `t` is in range; None if no point qualifies.
+
+    Uses a mask rather than positions, so `t` need not be sorted.
+    """
+    mask = pd.Series(True, index=t.index)
+    if at_most is not None:
+        mask &= t <= at_most
+    if above is not None:
+        mask &= t > above
+    selected = v[mask]
+    if selected.empty:
+        return None
+    return float(selected.min()), float(selected.max())
+
+
+def clearance_lower_bound(
+    region_min: float, y_max: float, clearance: float = INSET_CLEARANCE
+) -> float:
+    """Lower y-limit that puts `region_min` at the `clearance` axes fraction."""
+    return (region_min - clearance * y_max) / (1.0 - clearance)
+
+
+# --------------------------------------------------------------------------
+# Axes helpers
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class PlotOptions:
+    x_pad: float = 1.05
+    y_pad: float = 1.1
+    inset_temp: float = 14.8
+    make_inset: bool = True
+    figsize: tuple[float, float] = DEFAULT_FIGSIZE
+
+
+def new_figure(opts: PlotOptions) -> tuple[Figure, Axes]:
+    fig, ax = plt.subplots(figsize=opts.figsize, layout="constrained")
+    return fig, ax
+
+
+def plot_points(ax: Axes, t: pd.Series, v: pd.Series, sample: Sample,
+                *, legend: bool = True, clip: bool = False) -> None:
     ax.plot(
-        measured_temperature,
-        measured_heat_capacity,
+        t,
+        v,
+        linestyle="none",
+        marker=sample.marker,
+        color=sample.color,
         zorder=5,
-        clip_on=False,
-        label=rf"$\mathrm{{{formatted_label}}}$",
-        marker=m,
-        color=c,
-    )
-    ax.plot(
-        smoothed_temperature,
-        smoothed_heat_capacity,
-        linestyle="-",
-        linewidth=0.7,
-        color="black",
-        marker="None",
-        zorder=2,
-    )
-
-    if (
-        ax_inset is False  # pyright: ignore[reportUnnecessaryComparison]
-        or ax_inset is True  # pyright: ignore[reportUnnecessaryComparison]
-    ):
-        return  # pyright: ignore[reportUnreachable]
-
-    ax_inset.plot(
-        measured_temperature,
-        measured_heat_capacity,
-        zorder=5,
-        clip_on=True,
-        marker=m,
-        color=c,
-    )
-    ax_inset.plot(
-        smoothed_temperature,
-        smoothed_heat_capacity,
-        linestyle="-",
-        linewidth=0.7,
-        color="black",
-        marker="None",
-        zorder=2,
+        clip_on=clip,
+        label=sample.label if legend else None,
     )
 
 
-def generate_deviations_figures(
-    all_data: dict[int | str, pd.DataFrame], args: argparse.Namespace
-) -> None:
-    output_dir: str = args.output_dir
-    x_pad: float = args.x_padding
-    y_pad: float = args.y_padding
-    inset_x_max: float = args.inset_temp
-    dev_split: bool = args.dev_split
-
-    # Import Style Information
-    plt.style.use("./style.mplstyle")
-
-    if dev_split:
-        i = 0
-        for label, df in all_data.items():
-            # Ensure X and Y are aligned by dropping rows with NaNs in either column
-            clean_df = (
-                df[["Measured Temperature", "Fit Deviations"]]
-                .dropna()
-                .reset_index(drop=True)
-            )
-
-            # Skip plotting if there's no valid deviation data for this set
-            if clean_df.empty:
-                continue
-
-            fig, ax = plt.subplots(figsize=(5, 3.5))
-
-            inset_bounds = (0.50, 0.10, 0.40, 0.40)
-            ax_inset: Axes | bool = False
-            if args.make_inset:
-                if clean_df["Measured Temperature"].min() < inset_x_max:
-                    ax_inset = ax.inset_axes(inset_bounds)
-
-            inset_x_min = 0.0
-            inset_min_deviation = 0.0
-
-            # Use clean_df instead of df for all calculations and plotting
-            max_temperature = float(clean_df["Measured Temperature"].max()) * x_pad
-            min_deviation = float(clean_df["Fit Deviations"].min()) * y_pad
-            max_deviation = float(clean_df["Fit Deviations"].max()) * y_pad
-
-            max_idx = index_of_max(clean_df["Measured Temperature"], inset_x_max)
-            inset_max_deviation = (
-                (float(clean_df["Fit Deviations"].iloc[:max_idx].max()) * y_pad)
-                if max_idx != -1
-                else 0.0
-            )
-            inset_min_deviation = (
-                (float(clean_df["Fit Deviations"].iloc[:max_idx].min()) * y_pad)
-                if max_idx != -1
-                else 0.0
-            )
-
-            min_idx = index_of_min(
-                clean_df["Measured Temperature"], max_temperature * 0.5
-            )
-            sub_min = (
-                float(clean_df["Fit Deviations"].iloc[min_idx:].min())
-                if min_idx != -1
-                else 0.0
-            )
-            y_lower_bound = -((max_deviation - sub_min) / 0.4 - max_deviation)
-            if args.make_inset:
-                if clean_df["Measured Temperature"].min() < inset_x_max:
-                    if min_deviation > y_lower_bound:
-                        min_deviation = y_lower_bound
-
-            add_deviations_plot(
-                ax,
-                ax_inset,
-                str(label),
-                clean_df["Measured Temperature"],
-                clean_df["Fit Deviations"],
-                m=marker[i],
-                c=color[i],
-            )
-
-            format_figure(
-                ax,
-                ax_inset,
-                0.0,
-                max_temperature,
-                min_deviation,
-                max_deviation,
-                inset_x_min,
-                inset_x_max,
-                inset_min_deviation,
-                inset_max_deviation,
-                r"$T\mathrm{/K}$",
-                r"$(C - C_{fit}) / C_{fit} \times 100$",
-            )
-
-            add_center_line(
-                ax, ax_inset, 0.0, max_temperature * x_pad, 0.0, inset_x_max
-            )
-
-            ax.legend(
-                loc="upper right",
-                bbox_to_anchor=(0.95, 0.95),
-                frameon=False,
-                fontsize=8,
-            )
-
-            plt.savefig(f"{output_dir}/deviations_{i}.svg")
-            print(f"Figure saved to: {output_dir}/deviations_{i}.svg")
-            plt.close(fig)
-            i += 1
-
-    else:
-        fig, ax = plt.subplots(figsize=(5, 3.5))
-        inset_bounds = (0.50, 0.10, 0.40, 0.40)
-
-        ax_inset = False
-
-        if args.make_inset:
-            ax_inset = ax.inset_axes(inset_bounds)
-        inset_x_min = 0.0
-        inset_min_deviation = 0.0
-
-        max_temperature = 0.0
-        min_deviation = 0.0
-        max_deviation = 0.0
-        inset_max_deviation = 0.0
-        y_min = 0.0
-        i = 0
-
-        for label, df in all_data.items():
-            # Ensure X and Y are aligned
-            clean_df = (
-                df[["Measured Temperature", "Fit Deviations"]]
-                .dropna()
-                .reset_index(drop=True)
-            )
-
-            if clean_df.empty:
-                continue
-
-            # Plot the Heat Capacity using clean_df
-            add_deviations_plot(
-                ax,
-                ax_inset,
-                str(label),
-                clean_df["Measured Temperature"],
-                clean_df["Fit Deviations"],
-                m=marker[i],
-                c=color[i],
-            )
-
-            # Determine Maxima
-            if clean_df["Measured Temperature"].max() > max_temperature:
-                max_temperature = float(clean_df["Measured Temperature"].max())
-            if clean_df["Fit Deviations"].max() > max_deviation:
-                max_deviation = float(clean_df["Fit Deviations"].max())
-
-            max_idx = index_of_max(clean_df["Measured Temperature"], inset_x_max)
-            subset_max_dev = (
-                float(clean_df["Fit Deviations"].iloc[:max_idx].max())
-                if max_idx != -1
-                else 0.0
-            )
-            if subset_max_dev > inset_max_deviation:
-                inset_max_deviation = subset_max_dev
-
-            # Determine Minima
-            if clean_df["Fit Deviations"].min() < min_deviation:
-                min_deviation = float(clean_df["Fit Deviations"].min())
-
-            subset_min_dev = (
-                (float(clean_df["Fit Deviations"].iloc[:max_idx].min()) * y_pad)
-                if max_idx != -1
-                else 0.0
-            )
-            if subset_min_dev < inset_min_deviation:
-                inset_min_deviation = subset_min_dev
-
-            min_idx = index_of_min(
-                clean_df["Measured Temperature"], max_temperature * 0.5
-            )
-            sub_min_val = (
-                float(clean_df["Fit Deviations"].iloc[min_idx:].min())
-                if min_idx != -1
-                else 0.0
-            )
-            calculated_ymin = -(
-                (max_deviation * y_pad - sub_min_val) / 0.4 - max_deviation * y_pad
-            )
-            if args.make_inset and calculated_ymin < y_min:
-                y_min = calculated_ymin
-
-            i += 1
-
-        if y_min > min_deviation:
-            y_min = min_deviation * y_pad
-
-        inset_y_max = inset_max_deviation * y_pad
-        format_figure(
-            ax,
-            ax_inset,
-            0.0,
-            max_temperature * x_pad,
-            y_min,
-            max_deviation * y_pad,
-            inset_x_min,
-            inset_x_max,
-            inset_min_deviation,
-            inset_y_max,
-            r"$T\mathrm{/K}$",
-            r"$(C - C_{fit}) / C_{fit} \times 100$",
-        )
-
-        add_center_line(ax, ax_inset, 0.0, max_temperature * x_pad, 0.0, inset_x_max)
-
-        ax.legend(
-            loc="upper right", bbox_to_anchor=(0.95, 0.95), frameon=False, fontsize=8
-        )
-
-        plt.savefig(f"{output_dir}/deviations.svg")
-        print(f"Figure saved to: {output_dir}/deviations.svg")
-        plt.close(fig)
+def plot_curve(ax: Axes, t: pd.Series, v: pd.Series, *, color: str = "black",
+               label: str | None = None) -> None:
+    ax.plot(t, v, linestyle="-", linewidth=LINE_WIDTH, color=color,
+            marker="None", zorder=2, label=label)
 
 
-def add_deviations_plot(
+def snap_to_ticks(ax: Axes, *, x: bool, y: bool, x_ticks: int = MAJOR_TICKS,
+                  y_ticks: int = MAJOR_TICKS) -> None:
+    """Set the tick count, then optionally widen limits to the outer ticks."""
+    ax.xaxis.set_major_locator(ticker.MaxNLocator(x_ticks))
+    ax.yaxis.set_major_locator(ticker.MaxNLocator(y_ticks))
+    if x:
+        locs = ax.get_xticks()
+        ax.set_xlim(locs[0], locs[-1])
+    if y:
+        locs = ax.get_yticks()
+        ax.set_ylim(locs[0], locs[-1])
+
+
+def remove_overlapping_ticks(ax: Axes, *, keep_x_min: bool = False,
+                             keep_y_max: bool = False) -> None:
+    """Hide major tick marks that sit on the axes edges."""
+
+    def hide(locs: np.ndarray, ticks: list, lo: float, hi: float,
+             keep: Callable[[bool], bool]) -> None:
+        if len(locs) != len(ticks):
+            return
+        for loc, tick in zip(locs, ticks):
+            at_lo, at_hi = np.isclose(loc, lo), np.isclose(loc, hi)
+            if (at_lo or at_hi) and not keep(bool(at_lo)):
+                tick.tick1line.set_visible(False)
+                tick.tick2line.set_visible(False)
+
+    x_lo, x_hi = ax.get_xlim()
+    y_lo, y_hi = ax.get_ylim()
+    hide(ax.get_xticks(), ax.xaxis.get_major_ticks(), x_lo, x_hi,
+         lambda at_lo: keep_x_min and at_lo)
+    hide(ax.get_yticks(), ax.yaxis.get_major_ticks(), y_lo, y_hi,
+         lambda at_lo: keep_y_max and not at_lo)
+
+
+def add_legend(ax: Axes, loc: str) -> None:
+    ax.legend(loc=loc, bbox_to_anchor=LEGEND_ANCHORS[loc], frameon=False,
+              fontsize=LEGEND_FONTSIZE)
+
+
+def format_main_axes(
     ax: Axes,
-    ax_inset: Axes | bool,
-    label: str,
-    measured_temperature: pd.Series,
-    fit_deviations: pd.Series,
-    m: str = "s",
-    c: str = "blue",
-) -> None:
-    # Escape spaces so the LaTeX MathText engine recognizes them
-    formatted_label = label.replace(" ", r"\ ")
-
-    ax.plot(
-        measured_temperature,
-        fit_deviations,
-        zorder=5,
-        clip_on=False,
-        label=rf"$\mathrm{{{formatted_label}}}$",
-        marker=m,
-        color=c,
-    )
-
-    if ax_inset is True or ax_inset is False:
-        return
-
-    ax_inset.plot(
-        measured_temperature, fit_deviations, zorder=5, clip_on=True, marker=m, color=c
-    )
-
-
-def generate_transition_figures(
-    all_data: dict[int | str, pd.DataFrame], args: argparse.Namespace
-) -> None:
-    output_dir: str = args.output_dir
-    top_pad: float = 1.1
-
-    plt.style.use("./style.mplstyle")
-
-    i = 0
-    for label, df in all_data.items():
-        if df.get("Transition Temperature") is None:
-            i += 1
-            continue
-        if df.get("Transition Heat Capacity") is None:
-            i += 1
-            continue
-        if df.get("Spline Temperature") is None:
-            i += 1
-            continue
-        if df.get("Spline Heat Capacity") is None:
-            i += 1
-            continue
-
-        fig, ax = plt.subplots(figsize=(5, 3.5))
-        formatted_label = str(label).replace(" ", r"\ ")
-
-        temperature = df["Transition Temperature"]
-        heat_capacity = df["Transition Heat Capacity"]
-
-        fit_temperature = df["Spline Temperature"]
-        fit_heat_capacity = df["Spline Heat Capacity"]
-
-        min_temperature = fit_temperature.min()
-        max_temperature = fit_temperature.max()
-        min_heat_capacity = fit_heat_capacity.min()
-        max_heat_capacity = fit_heat_capacity.max() * top_pad
-
-        ax.plot(
-            temperature,
-            heat_capacity,
-            zorder=5,
-            clip_on=False,
-            label=rf"$\mathrm{{{formatted_label}}}$",
-            marker=marker[i],
-            color=color[i],
-        )
-
-        ax.plot(
-            fit_temperature,
-            fit_heat_capacity,
-            linestyle="-",
-            linewidth=0.7,
-            color="black",
-            marker="None",
-            zorder=2,
-        )
-
-        ax.set_xlim(min_temperature, max_temperature)
-        ax.set_ylim(min_heat_capacity, max_heat_capacity)
-
-        ax.xaxis.set_major_locator(ticker.MaxNLocator(7))
-        ax.yaxis.set_major_locator(ticker.MaxNLocator(7))
-
-        x_ticks = ax.get_xticks()
-        y_ticks = ax.get_yticks()
-        ax.set_xlim(x_ticks[0], x_ticks[-1])
-        ax.set_ylim(y_ticks[0], y_ticks[-1])
-
-        min_temperature, max_temperature = ax.get_xlim()
-        min_heat_capacity, max_heat_capacity = ax.get_ylim()
-
-        remove_overlapping_ticks(
-            ax, min_temperature, max_temperature, min_heat_capacity, max_heat_capacity
-        )
-
-        ax.legend(
-            loc="upper right", bbox_to_anchor=(0.95, 0.95), frameon=False, fontsize=8
-        )
-
-        ax.set_xlabel(r"$T\mathrm{/K}$")
-        ax.set_ylabel(
-            r"$C_{p,\mathrm{m}}\mathrm{\,(J\cdot K^{-1}\!\!\cdot mol^{-1})}-C_{p,\mathrm{lattice}}\mathrm{\,(J\cdot K^{-1}\!\!\cdot mol^{-1})}$",
-        )
-
-        plt.savefig(f"{output_dir}/transition_{i}.svg")
-        print(f"Figure saved to: {output_dir}/transition_{i}.svg")
-
-        plt.close(fig)
-
-        i += 1
-
-
-def generate_tga_figures(
-    all_data: dict[int | str, pd.DataFrame], args: argparse.Namespace
-) -> None:
-    output_dir: str = args.output_dir
-    bottom_pad: float = 0.9
-
-    plt.style.use("./style.mplstyle")
-
-    i = 0
-    for label, df in all_data.items():
-        fig, ax = plt.subplots(figsize=(5, 3.5))
-        formatted_label = str(label).replace(" ", r"\ ")
-
-        temperature = df["TGA Temperature"]
-        mass_percent = df["TGA Mass Loss"]
-
-        min_temperature = float(temperature.min())
-        max_temperature = float(temperature.max())
-        min_mass_percent = float(mass_percent.min())
-        max_mass_percent = float(mass_percent.max())
-
-        ax.plot(
-            temperature,
-            mass_percent,
-            linestyle="-",
-            linewidth=0.7,
-            color=color[i],
-            label=rf"$\mathrm{{{formatted_label}}}$",
-            marker="None",
-            zorder=2,
-        )
-
-        ax.set_xlim(min_temperature, max_temperature)
-        ax.set_ylim(bottom=min_mass_percent * bottom_pad, top=max_mass_percent)
-
-        ax.xaxis.set_major_locator(ticker.MaxNLocator(7))
-        ax.yaxis.set_major_locator(ticker.MaxNLocator(7))
-
-        x_ticks = ax.get_xticks()
-        y_ticks = ax.get_yticks()
-        ax.set_xlim(x_ticks[0], x_ticks[-1])
-        ax.set_ylim(y_ticks[0], y_ticks[-1])
-
-        min_temperature, max_temperature = ax.get_xlim()
-        min_mass_limit, max_mass_limit = ax.get_ylim()
-
-        remove_overlapping_ticks(
-            ax, min_temperature, max_temperature, min_mass_limit, max_mass_limit
-        )
-
-        ax.legend(
-            loc="upper right", bbox_to_anchor=(0.95, 0.95), frameon=False, fontsize=8
-        )
-
-        ax.set_xlabel(r"$T\mathrm{\circ C}$")
-        ax.set_ylabel(r"$\mathrm{Mass/%}$")
-
-        plt.savefig(f"{output_dir}/tga_{i}.svg")
-        print(f"Figure saved to: {output_dir}/tga_{i}.svg")
-
-        plt.close(fig)
-
-        i += 1
-
-
-def add_center_line(
-    ax: Axes,
-    ax_inset: Axes | bool,
-    x_min: float,
-    x_max: float,
-    inset_x_min: float,
-    inset_x_max: float,
-) -> None:
-    ax.axhline(0, linestyle="-", linewidth=0.7, color="black", zorder=2)
-
-    if ax_inset is not False and ax_inset is not True:
-        ax_inset.axhline(0, linestyle="-", linewidth=0.7, color="black", zorder=2)
-
-
-def format_figure(
-    ax: Axes,
-    ax_inset: Axes | bool,
-    x_min: float,
-    x_max: float,
-    y_min: float,
-    y_max: float,
-    inset_x_min: float,
-    inset_x_max: float,
-    inset_y_min: float,
-    inset_y_max: float,
+    xlim: tuple[float, float],
+    ylim: tuple[float, float],
     x_label: str,
     y_label: str,
+    *,
+    legend_loc: str,
+    snap_x: bool,
 ) -> None:
-    # Set Plot Limits
-    ax.set_xlim(x_min, x_max)
-    ax.set_ylim(bottom=y_min, top=y_max)
+    """Apply limits, ticks, labels and legend to a figure's main axes.
 
-    # Set Number of Major Ticks
-    ax.xaxis.set_major_locator(ticker.MaxNLocator(7))
-    ax.yaxis.set_major_locator(ticker.MaxNLocator(7))
-
-    y_ticks = ax.get_yticks()
-    ax.set_ylim(y_ticks[0], y_ticks[-1])
-
-    x_min, x_max = ax.get_xlim()
-    y_min, y_max = ax.get_ylim()
-
-    # Remove Ticks Overlapping with Spines
-    remove_overlapping_ticks(ax, x_min, x_max, y_min, y_max)
-
-    # Generate Legend & Axis Labels
-    ax.legend(loc="upper left", bbox_to_anchor=(0.05, 0.95), frameon=False, fontsize=8)
-
-    ax.set_xlabel(rf"{x_label}")
-    ax.set_ylabel(rf"{y_label}")
-
-    # Execute inset formatting ONLY if ax_inset exists
-    if ax_inset is not False and ax_inset is not True:
-        # Set Inset Limits
-        ax_inset.set_xlim(inset_x_min, inset_x_max)
-        ax_inset.set_ylim(bottom=inset_y_min, top=inset_y_max)
-
-        # Refactor Inset Spines & Ticks
-        ax_inset.yaxis.tick_right()
-        ax_inset.yaxis.set_label_position("right")
-
-        ax_inset.spines["top"].set_visible(False)
-        ax_inset.spines["left"].set_visible(False)
-
-        ax_inset.tick_params(
-            axis="both",
-            which="both",
-            direction="in",
-            top=False,
-            left=False,
-            right=True,
-            bottom=True,
-            labelsize=8,
-        )
-
-        # Set Number of Inset Major Ticks
-        ax_inset.xaxis.set_major_locator(ticker.MaxNLocator(int(inset_x_max / 2 + 1)))
-        ax_inset.yaxis.set_major_locator(ticker.MaxNLocator(5))
-
-        ix_ticks = ax_inset.get_xticks()
-        iy_ticks = ax_inset.get_yticks()
-        ax_inset.set_xlim(ix_ticks[0], ix_ticks[-1])
-        ax_inset.set_ylim(iy_ticks[0], iy_ticks[-1])
-
-        inset_x_min, inset_x_max = ax_inset.get_xlim()
-        inset_y_min, inset_y_max = ax_inset.get_ylim()
-
-        # Remove Inset Ticks Overlapping with Spines
-        remove_overlapping_ticks(
-            ax_inset,
-            inset_x_min,
-            inset_x_max,
-            inset_y_min,
-            inset_y_max,
-            keep_x_zero=True,
-            keep_y_max=True,
-        )
+    Heat-capacity and deviation figures don't snap x, because their x-limit
+    comes from the user's --x-padding; transition and TGA figures snap both.
+    """
+    ax.set_xlim(*nonsingular(*xlim))
+    ax.set_ylim(*nonsingular(*ylim))
+    snap_to_ticks(ax, x=snap_x, y=True)
+    remove_overlapping_ticks(ax)
+    ax.set_xlabel(x_label)
+    ax.set_ylabel(y_label)
+    add_legend(ax, legend_loc)
 
 
-def remove_overlapping_ticks(
-    ax: Axes,
-    x_min: float,
-    x_max: float,
-    y_min: float,
-    y_max: float,
-    keep_x_zero: bool = False,
-    keep_y_max: bool = False,
-) -> None:
-    x_locs = ax.get_xticks()
-    x_ticks = ax.xaxis.get_major_ticks()
+def format_inset(inset: Axes, xlim: tuple[float, float],
+                 ylim: tuple[float, float]) -> None:
+    inset.set_xlim(*nonsingular(*xlim))
+    inset.set_ylim(*nonsingular(*ylim))
 
-    if len(x_locs) == len(x_ticks):
-        for loc, tick in zip(x_locs, x_ticks):
-            if np.isclose(loc, x_min):
-                if not keep_x_zero:
-                    tick.tick1line.set_visible(False)
-                    tick.tick2line.set_visible(False)
-            elif np.isclose(loc, x_max):
-                tick.tick1line.set_visible(False)
-                tick.tick2line.set_visible(False)
+    inset.yaxis.tick_right()
+    inset.yaxis.set_label_position("right")
+    inset.spines["top"].set_visible(False)
+    inset.spines["left"].set_visible(False)
+    inset.tick_params(axis="both", which="both", direction="in", top=False,
+                      left=False, right=True, bottom=True,
+                      labelsize=INSET_LABEL_SIZE)
 
-    y_locs = ax.get_yticks()
-    y_ticks = ax.yaxis.get_major_ticks()
-
-    if len(y_locs) == len(y_ticks):
-        for loc, tick in zip(y_locs, y_ticks):
-            if np.isclose(loc, y_max):
-                if not keep_y_max:
-                    tick.tick1line.set_visible(False)
-                    tick.tick2line.set_visible(False)
-            elif np.isclose(loc, y_min):
-                tick.tick1line.set_visible(False)
-                tick.tick2line.set_visible(False)
+    snap_to_ticks(inset, x=True, y=True, x_ticks=INSET_X_TICKS,
+                  y_ticks=INSET_Y_TICKS)
+    remove_overlapping_ticks(inset, keep_x_min=True, keep_y_max=True)
 
 
-def index_of_max(arr: pd.Series, target: float) -> int:
-    max_val = float("-inf")
-    max_idx = -1
-
-    for idx, val in enumerate(arr):
-        if target > val > max_val:
-            max_val = float(val)
-            max_idx = idx
-
-    return max_idx
+def add_zero_line(*axes: Axes | None) -> None:
+    for ax in axes:
+        if ax is not None:
+            ax.axhline(0, linestyle="-", linewidth=LINE_WIDTH, color="black",
+                       zorder=2)
 
 
-def index_of_min(arr: pd.Series, target: float) -> int:
-    min_val = float("inf")
-    min_idx = -1
-
-    for idx, val in enumerate(arr):
-        if target < val < min_val:
-            min_val = float(val)
-            min_idx = idx
-
-    return min_idx
+# --------------------------------------------------------------------------
+# Figures
+# --------------------------------------------------------------------------
 
 
-def main() -> None:
-    args = parse_input()
+def heat_capacity_figure(samples: Sequence[Sample],
+                         opts: PlotOptions) -> Figure | None:
+    """All samples' heat capacity on one plot, with a low-temperature inset.
+
+    The inset is drawn when any sample has data at or below `inset_temp`.
+    """
+    series = series_with(samples, MEASURED_T, MEASURED_CP,
+                         figure="Heat capacity")
+    if not series:
+        return None
+
+    fig, ax = new_figure(opts)
+    low = [extrema(df[MEASURED_T], df[MEASURED_CP], at_most=opts.inset_temp)
+           for _, df in series]
+    low_ext = [e for e in low if e is not None]
+    inset = ax.inset_axes(INSET_BOUNDS) if low_ext else None
+
+    for sample, df in series:
+        smoothed = sample.columns(SMOOTHED_T, SMOOTHED_CP)
+        for target in (ax, inset):
+            if target is None:
+                continue
+            plot_points(target, df[MEASURED_T], df[MEASURED_CP], sample,
+                        legend=target is ax, clip=target is not ax)
+            if smoothed is not None and not smoothed.empty:
+                plot_curve(target, smoothed[SMOOTHED_T], smoothed[SMOOTHED_CP])
+
+    t_max = max(float(df[MEASURED_T].max()) for _, df in series)
+    cp_max = max(float(df[MEASURED_CP].max()) for _, df in series)
+    format_main_axes(
+        ax,
+        (0.0, pad_limits(0.0, t_max, opts.x_pad)[1]),
+        (0.0, pad_limits(0.0, cp_max, opts.y_pad)[1]),
+        T_KELVIN_LABEL,
+        HEAT_CAPACITY_LABEL,
+        legend_loc="upper left",
+        snap_x=False,
+    )
+    if inset is not None:
+        inset_hi = max(e[1] for e in low_ext)
+        format_inset(inset, (0.0, opts.inset_temp),
+                     (0.0, pad_limits(0.0, inset_hi, opts.y_pad)[1]))
+    return fig
+
+
+def deviations_figure(series: Sequence[tuple[Sample, pd.DataFrame]],
+                      opts: PlotOptions) -> Figure:
+    """Fit deviations for one or more samples on one plot.
+
+    With an inset, the lower y-limit is lowered so data to the right of the
+    inset's left edge stays above it. Both y-ranges always include zero.
+    """
+    fig, ax = new_figure(opts)
+
+    t_max = max(float(df[MEASURED_T].max()) for _, df in series)
+    d_min = min(0.0, min(float(df[FIT_DEVIATIONS].min()) for _, df in series))
+    d_max = max(0.0, max(float(df[FIT_DEVIATIONS].max()) for _, df in series))
+    x_hi = pad_limits(0.0, t_max, opts.x_pad)[1]
+    y_lo, y_hi = pad_limits(d_min, d_max, opts.y_pad)
+
+    low = [extrema(df[MEASURED_T], df[FIT_DEVIATIONS], at_most=opts.inset_temp)
+           for _, df in series]
+    low_ext = [e for e in low if e is not None]
+    inset = (ax.inset_axes(INSET_BOUNDS)
+             if opts.make_inset and low_ext else None)
+
+    for sample, df in series:
+        plot_points(ax, df[MEASURED_T], df[FIT_DEVIATIONS], sample)
+        if inset is not None:
+            plot_points(inset, df[MEASURED_T], df[FIT_DEVIATIONS], sample,
+                        legend=False, clip=True)
+
+    if inset is not None:
+        inset_left = INSET_BOUNDS[0] * x_hi
+        right = [extrema(df[MEASURED_T], df[FIT_DEVIATIONS], above=inset_left)
+                 for _, df in series]
+        right_mins = [e[0] for e in right if e is not None]
+        if right_mins:
+            y_lo = min(y_lo, clearance_lower_bound(min(right_mins), y_hi))
+
+    format_main_axes(ax, (0.0, x_hi), (y_lo, y_hi), T_KELVIN_LABEL,
+                     DEVIATION_LABEL, legend_loc="upper right", snap_x=False)
+    if inset is not None:
+        i_lo = min(0.0, min(e[0] for e in low_ext))
+        i_hi = max(0.0, max(e[1] for e in low_ext))
+        format_inset(inset, (0.0, opts.inset_temp),
+                     pad_limits(i_lo, i_hi, opts.y_pad))
+    add_zero_line(ax, inset)
+    return fig
+
+
+def transition_figure(sample: Sample, points: pd.DataFrame,
+                      spline: pd.DataFrame, opts: PlotOptions) -> Figure:
+    """Transition heat capacity with its spline fit, for one sample."""
+    fig, ax = new_figure(opts)
+    plot_points(ax, points[TRANSITION_T], points[TRANSITION_CP], sample)
+    plot_curve(ax, spline[SPLINE_T], spline[SPLINE_CP])
+
+    t = pd.concat([points[TRANSITION_T], spline[SPLINE_T]])
+    cp = pd.concat([points[TRANSITION_CP], spline[SPLINE_CP]])
+    cp_lo, cp_hi = float(cp.min()), float(cp.max())
+    format_main_axes(
+        ax,
+        (float(t.min()), float(t.max())),
+        (cp_lo, pad_limits(cp_lo, cp_hi, opts.y_pad)[1]),
+        T_KELVIN_LABEL,
+        TRANSITION_LABEL,
+        legend_loc="upper right",
+        snap_x=True,
+    )
+    return fig
+
+
+def tga_figure(sample: Sample, df: pd.DataFrame, opts: PlotOptions) -> Figure:
+    """TGA mass against temperature, for one sample."""
+    fig, ax = new_figure(opts)
+    plot_curve(ax, df[TGA_T], df[TGA_MASS], color=sample.color,
+               label=sample.label)
+
+    m_lo, m_hi = float(df[TGA_MASS].min()), float(df[TGA_MASS].max())
+    format_main_axes(
+        ax,
+        (float(df[TGA_T].min()), float(df[TGA_T].max())),
+        (pad_limits(m_lo, m_hi, opts.y_pad)[0], m_hi),
+        T_CELSIUS_LABEL,
+        MASS_PERCENT_LABEL,
+        legend_loc="upper right",
+        snap_x=True,
+    )
+    return fig
+
+
+def save_figure(fig: Figure, out_dir: Path, stem: str, fmt: str) -> Path:
+    path = out_dir / f"{stem}.{fmt}"
+    fig.savefig(path, format=fmt)
+    plt.close(fig)
+    log.info("Figure saved to: %s", path)
+    return path
+
+
+# --------------------------------------------------------------------------
+# Pipeline
+# --------------------------------------------------------------------------
+
+
+def generate_figures(samples: Sequence[Sample], args: argparse.Namespace,
+                     out_dir: Path) -> list[Path]:
+    opts = PlotOptions(
+        x_pad=args.x_padding,
+        y_pad=args.y_padding,
+        inset_temp=args.inset_temp,
+        make_inset=args.make_inset,
+        figsize=(args.fig_width, args.fig_height),
+    )
+    fmt: str = args.format
+    saved: list[Path] = []
+
+    with plt.style.context(STYLE_PATH):
+        if args.heat_capacity:
+            fig = heat_capacity_figure(samples, opts)
+            if fig is not None:
+                saved.append(save_figure(fig, out_dir, "heat_capacity", fmt))
+
+        if args.deviations:
+            series = series_with(samples, MEASURED_T, FIT_DEVIATIONS,
+                                 figure="Deviations")
+            if series and args.dev_split:
+                for sample, df in series:
+                    fig = deviations_figure([(sample, df)], opts)
+                    saved.append(save_figure(fig, out_dir,
+                                             f"deviations_{sample.slug}", fmt))
+            elif series:
+                fig = deviations_figure(series, opts)
+                saved.append(save_figure(fig, out_dir, "deviations", fmt))
+
+        if args.transition:
+            # Points and spline columns can differ in length, so read them
+            # separately rather than dropping rows across all four.
+            for sample in samples:
+                points = sample.columns(TRANSITION_T, TRANSITION_CP)
+                spline = sample.columns(SPLINE_T, SPLINE_CP)
+                if (points is None or spline is None or points.empty
+                        or spline.empty):
+                    log.info("Transition: skipping '%s' (no transition and "
+                             "spline data)", sample.name)
+                    continue
+                fig = transition_figure(sample, points, spline, opts)
+                saved.append(save_figure(fig, out_dir,
+                                         f"transition_{sample.slug}", fmt))
+
+        if args.tga:
+            for sample, df in series_with(samples, TGA_T, TGA_MASS,
+                                          figure="TGA", required=False):
+                fig = tga_figure(sample, df, opts)
+                saved.append(save_figure(fig, out_dir, f"tga_{sample.slug}",
+                                         fmt))
+
+    if not saved:
+        log.warning("No figures were produced.")
+    return saved
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+
+def str_to_bool(value: str) -> bool:
+    lowered = value.strip().lower()
+    if lowered in {"true", "1", "t", "y", "yes"}:
+        return True
+    if lowered in {"false", "0", "f", "n", "no"}:
+        return False
+    raise argparse.ArgumentTypeError(f"expected true or false, got '{value}'")
+
+
+def add_bool_flag(parser: argparse.ArgumentParser, short: str | None,
+                  long: str, default: bool, help: str) -> None:
+    """Add --name/--no-name, plus a short form that takes an optional value.
+
+    The short form keeps older invocations like `-d false` working; `-d` on
+    its own means true.
+    """
+    dest = long.lstrip("-").replace("-", "_")
+    parser.add_argument(long, dest=dest, action=argparse.BooleanOptionalAction,
+                        default=default, help=help)
+    if short:
+        parser.add_argument(short, dest=dest, type=str_to_bool, nargs="?",
+                            const=True, default=argparse.SUPPRESS,
+                            metavar="BOOL", help=f"Same as {long}/--no-"
+                            f"{long.lstrip('-')}.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Automated pipeline to process Excel data into "
+        "publication-ready figures."
+    )
+    parser.add_argument("-i", "--input", required=True,
+                        help="Path to input Excel file.")
+    parser.add_argument("-o", "--output-dir", default="./figures",
+                        help="Path to output directory.")
+    parser.add_argument("-f", "--format", choices=OUTPUT_FORMATS,
+                        default="svg", help="Output file format.")
+    parser.add_argument("-x", "--x-padding", type=float, default=1.05,
+                        help="Padding for x-axes. 1 means no padding.")
+    parser.add_argument("-y", "--y-padding", type=float, default=1.1,
+                        help="Padding for y-axes. 1 means no padding.")
+    parser.add_argument("-t", "--inset-temp", type=float, default=14.8,
+                        help="Maximum temperature of the inset.")
+    parser.add_argument("--fig-width", type=float, default=DEFAULT_FIGSIZE[0],
+                        help="Figure width in inches.")
+    parser.add_argument("--fig-height", type=float,
+                        default=DEFAULT_FIGSIZE[1],
+                        help="Figure height in inches.")
+    add_bool_flag(parser, None, "--heat-capacity", True,
+                  "Generate the heat-capacity figure.")
+    add_bool_flag(parser, None, "--deviations", True,
+                  "Generate deviation figures.")
+    add_bool_flag(parser, "-d", "--dev-split", True,
+                  "One deviation figure per sample instead of a combined one.")
+    add_bool_flag(parser, "-m", "--make-inset", True,
+                  "Add a low-temperature inset to deviation figures.")
+    add_bool_flag(parser, "-g", "--tga", False, "Generate TGA figures.")
+    add_bool_flag(parser, "-k", "--transition", False,
+                  "Generate transition figures.")
+    return parser
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.x_padding < 1 or args.y_padding < 1:
+        parser.error("padding must be at least 1 (1 means no padding)")
+    if args.inset_temp <= 0:
+        parser.error("--inset-temp must be positive")
+    if args.fig_width <= 0 or args.fig_height <= 0:
+        parser.error("figure dimensions must be positive")
+    return args
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    # Sheet names often contain characters (e.g. "⋅") that a Windows console
+    # can't encode; replace them rather than crash.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
+
+    args = parse_args(argv)
+    # Configure only this script's logger, so matplotlib's own INFO messages
+    # (font substitutions and the like) stay hidden.
+    if not log.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        log.addHandler(handler)
+    log.setLevel(logging.INFO)
+
+    out_dir = Path(args.output_dir)
+    log.info("Loading data from: %s", args.input)
+    log.info("Output directory: %s", out_dir)
 
     try:
-        all_data = read_excel_file(args.input)
+        samples = load_samples(args.input)
+    except (OSError, ValueError, InvalidFileException,
+            zipfile.BadZipFile) as e:
+        log.error("Could not read %s: %s", args.input, e)
+        return 1
 
-        generate_heat_capacity_figure(all_data, args)
-
-        generate_deviations_figures(all_data, args)
-
-        if args.tga is True:
-            generate_tga_figures(all_data, args)
-
-        if args.transition is True:
-            generate_transition_figures(all_data, args)
-
-    except Exception as e:
-        print(e)
-        exit(1)
-
-    exit(0)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    generate_figures(samples, args, out_dir)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
